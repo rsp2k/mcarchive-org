@@ -6,16 +6,25 @@ import fnmatch
 import os
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastmcp import FastMCP
 from pydantic import Field
 
 from mcarchive_org import __version__
-from mcarchive_org.client import ArchiveClient
+from mcarchive_org.client import (
+    ArchiveClient,
+    ArchiveError,
+    validate_filename,
+    validate_identifier,
+)
 
-DEFAULT_DOWNLOAD_ROOT = Path(
-    os.environ.get("MCARCHIVE_DOWNLOAD_ROOT", Path.cwd() / "downloads")
-).expanduser()
+
+def _resolve_download_root() -> Path:
+    """Resolve the download root lazily so env-var changes after import are honored."""
+    return Path(
+        os.environ.get("MCARCHIVE_DOWNLOAD_ROOT", str(Path.cwd() / "downloads"))
+    ).expanduser()
 
 mcp = FastMCP(
     name="mcarchive-org",
@@ -42,18 +51,29 @@ def _human_size(n: int | str | None) -> str:
     return f"{x:.1f} PB"
 
 
+def _parse_size(raw: Any) -> int | None:
+    """Best-effort int parse of archive.org size fields. None if unparseable."""
+    if raw is None:
+        return None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+
+
 def _enrich_file(identifier: str, f: dict[str, Any]) -> dict[str, Any]:
     name = f.get("name", "")
+    size = _parse_size(f.get("size"))
     return {
         "name": name,
         "format": f.get("format"),
-        "size": int(f["size"]) if f.get("size") and str(f["size"]).isdigit() else None,
-        "size_human": _human_size(f.get("size")),
+        "size": size,
+        "size_human": _human_size(size if size is not None else f.get("size")),
         "md5": f.get("md5"),
         "sha1": f.get("sha1"),
         "mtime": f.get("mtime"),
         "source": f.get("source"),
-        "download_url": f"https://archive.org/download/{identifier}/{name}",
+        "download_url": f"https://archive.org/download/{identifier}/{quote(name, safe='/')}",
     }
 
 
@@ -61,6 +81,36 @@ def _matches(name: str, format_: str | None, name_glob: str | None, formats: lis
     if name_glob and not fnmatch.fnmatchcase(name, name_glob):
         return False
     return not (formats and (format_ or "").lower() not in {f.lower() for f in formats})
+
+
+def _confine_dest(identifier: str, filename: str, dest_dir: str | None) -> Path:
+    """Construct + verify the download destination path.
+
+    Validates inputs, resolves the path, and asserts it lives inside the allowed
+    download root. Raises ValueError on any escape attempt — never returns an
+    unsafe path.
+    """
+    validate_identifier(identifier)
+    validate_filename(filename)
+
+    download_root = _resolve_download_root().resolve()
+    if dest_dir:
+        target_dir = Path(dest_dir).expanduser().resolve()
+    else:
+        target_dir = (download_root / identifier).resolve()
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if target_dir.is_symlink():
+        raise ValueError(f"download directory must not be a symlink: {target_dir}")
+
+    # Build dest, then resolve and confirm containment. Path.resolve() collapses
+    # '..' even on non-existent leaves, so escape attempts surface here.
+    dest = (target_dir / filename).resolve()
+    if not dest.is_relative_to(target_dir):
+        raise ValueError(
+            f"refusing destination outside target dir: {dest} not under {target_dir}"
+        )
+    return dest
 
 
 # ---------- tools ----------
@@ -132,6 +182,13 @@ async def get_item_metadata(
 
     By default omits the (potentially huge) files[] array — call list_files for that.
     """
+    return await _fetch_item_metadata(identifier, include_files=include_files)
+
+
+async def _fetch_item_metadata(identifier: str, include_files: bool) -> dict[str, Any]:
+    """Shared metadata-fetching logic. Used by both the tool and the MCP resource
+    so neither has to depend on the other's `.fn` attribute."""
+    validate_identifier(identifier)
     async with ArchiveClient() as c:
         data = await c.metadata(identifier)
 
@@ -177,6 +234,7 @@ async def list_files(
 
     Each entry includes a ready-to-use `download_url`.
     """
+    validate_identifier(identifier)
     async with ArchiveClient() as c:
         files = await c.files(identifier)
 
@@ -199,8 +257,10 @@ def get_file_url(
     filename: Annotated[str, Field(description="Exact filename as shown in list_files.")],
 ) -> dict[str, str]:
     """Build the canonical download URL for a file without fetching anything."""
+    validate_identifier(identifier)
+    validate_filename(filename)
     return {
-        "url": f"https://archive.org/download/{identifier}/{filename}",
+        "url": f"https://archive.org/download/{identifier}/{quote(filename, safe='/')}",
         "item_url": f"https://archive.org/details/{identifier}",
     }
 
@@ -222,18 +282,29 @@ async def download_file(
         Field(description="If false and file exists, resume the download (Range request)."),
     ] = False,
 ) -> dict[str, Any]:
-    """Download a file to disk. Supports resume via HTTP Range when overwrite=false."""
-    target_dir = Path(dest_dir).expanduser() if dest_dir else (DEFAULT_DOWNLOAD_ROOT / identifier)
-    dest = target_dir / filename
-    if overwrite and dest.exists():
+    """Download a file to disk. Supports resume via HTTP Range when overwrite=false.
+
+    The destination is path-confined to either `dest_dir` (when given) or
+    $MCARCHIVE_DOWNLOAD_ROOT/{identifier}. Filenames containing '..', absolute
+    paths, or NUL bytes are rejected before any FS or network I/O.
+    """
+    dest = _confine_dest(identifier, filename, dest_dir)
+    if overwrite and dest.exists() and not dest.is_symlink():
+        dest.unlink()
+    elif overwrite and dest.is_symlink():
+        # Don't follow the symlink to delete the target; remove the link itself.
         dest.unlink()
 
-    async with ArchiveClient() as c:
-        result = await c.download_to_file(identifier, filename, dest, verify_md5=verify_md5)
+    try:
+        async with ArchiveClient() as c:
+            result = await c.download_to_file(identifier, filename, dest, verify_md5=verify_md5)
+    except ArchiveError as e:
+        # Re-raise with the destination context so the caller can act on it.
+        raise ArchiveError(f"{e} (dest={dest})") from e
 
     result["identifier"] = identifier
     result["filename"] = filename
-    result["size_human"] = _human_size(result.get("bytes"))
+    result["size_human"] = _human_size(result.get("bytes_written"))
     return result
 
 
@@ -243,7 +314,7 @@ async def download_file(
 @mcp.resource("archive://item/{identifier}")
 async def item_resource(identifier: str) -> dict[str, Any]:
     """Expose item metadata as a readable MCP resource."""
-    return await get_item_metadata.fn(identifier=identifier, include_files=False)  # type: ignore[attr-defined]
+    return await _fetch_item_metadata(identifier, include_files=False)
 
 
 # ---------- entry point ----------

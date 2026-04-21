@@ -12,7 +12,7 @@ import pytest
 
 from mcarchive_org.client import ArchiveClient
 
-pytestmark = [pytest.mark.asyncio, pytest.mark.network]
+pytestmark = pytest.mark.network
 
 
 async def test_search_nasa_item():
@@ -41,7 +41,7 @@ async def test_download_small_file(tmp_path: Path):
         result = await c.download_to_file(
             "nasa", small["name"], dest, verify_md5=small.get("md5")
         )
-    assert result["bytes"] > 0
+    assert result["bytes_written"] > 0
     if small.get("md5"):
         assert result["md5_ok"] is True
 

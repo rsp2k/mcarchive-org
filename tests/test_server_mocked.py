@@ -10,6 +10,7 @@ These exercise the MCP tool functions directly and verify:
 from __future__ import annotations
 
 import asyncio
+import os
 from contextlib import asynccontextmanager
 
 import httpx
@@ -21,8 +22,10 @@ from mcarchive_org.server import (
     _enrich_doc,
     _normalize_collection,
     download_file,
+    get_download_root,
     get_item_metadata,
     search_items,
+    set_download_root,
 )
 
 
@@ -168,6 +171,75 @@ async def test_concurrent_downloads_same_file_are_serialized(tmp_path, monkeypat
 
     # The lock should have prevented any overlap.
     assert state["max_active"] == 1
+
+
+# ---------- runtime download root management ----------
+
+
+def test_get_download_root_reports_env_value(tmp_path, monkeypatch):
+    monkeypatch.setenv("MCARCHIVE_DOWNLOAD_ROOT", str(tmp_path))
+    info = get_download_root()
+    assert info["download_root"] == str(tmp_path.resolve())
+    assert info["source"] == "MCARCHIVE_DOWNLOAD_ROOT env var"
+    assert info["raw_env_value"] == str(tmp_path)
+
+
+def test_get_download_root_reports_default_when_no_env(monkeypatch):
+    monkeypatch.delenv("MCARCHIVE_DOWNLOAD_ROOT", raising=False)
+    info = get_download_root()
+    assert info["source"] == "default (./downloads under server CWD)"
+    assert info["raw_env_value"] is None
+
+
+def test_set_download_root_changes_env_and_creates_dir(tmp_path, monkeypatch):
+    monkeypatch.delenv("MCARCHIVE_DOWNLOAD_ROOT", raising=False)
+    target = tmp_path / "new" / "spot"
+    assert not target.exists()
+
+    info = set_download_root(path=str(target))
+
+    assert info["download_root"] == str(target.resolve())
+    assert info["changed"] is True
+    assert target.exists() and target.is_dir()
+    assert os.environ["MCARCHIVE_DOWNLOAD_ROOT"] == str(target.resolve())
+
+
+def test_set_download_root_expands_tilde(tmp_path, monkeypatch):
+    monkeypatch.delenv("MCARCHIVE_DOWNLOAD_ROOT", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    info = set_download_root(path="~/dl")
+
+    assert info["download_root"] == str((tmp_path / "dl").resolve())
+    assert (tmp_path / "dl").exists()
+
+
+@pytest.mark.parametrize("forbidden", ["/etc", "/usr/local", "/var/log", "/", "/sys"])
+def test_set_download_root_refuses_system_dirs(forbidden):
+    with pytest.raises(ValueError, match="system directory"):
+        set_download_root(path=forbidden)
+
+
+async def test_set_download_root_takes_effect_for_next_download(tmp_path, monkeypatch):
+    """The lazy-resolved root means a runtime change is honored by download_file
+    on the very next call without restarting."""
+    monkeypatch.delenv("MCARCHIVE_DOWNLOAD_ROOT", raising=False)
+    set_download_root(path=str(tmp_path / "first"))
+
+    def handler(req):
+        return httpx.Response(200, content=b"data")
+
+    async with swap_shared_client(handler):
+        await download_file(identifier="nasa", filename="a.bin", overwrite=True)
+        # Now move the root to a different directory mid-session.
+        set_download_root(path=str(tmp_path / "second"))
+        await download_file(identifier="nasa", filename="b.bin", overwrite=True)
+
+    assert (tmp_path / "first" / "nasa" / "a.bin").exists()
+    assert (tmp_path / "second" / "nasa" / "b.bin").exists()
+
+
+# ---------- M2 (continued): cross-file parallelism ----------
 
 
 async def test_concurrent_downloads_different_files_run_in_parallel(tmp_path, monkeypatch):

@@ -329,11 +329,21 @@ class ArchiveClient:
         verify_md5: str | None = None,
         chunk_cb=None,
     ) -> dict[str, Any]:
-        """Download with resume support. Returns stats + md5 verification result.
+        """Download with resume support, atomically promoted on success.
 
-        Caller is responsible for ensuring `dest` is confined to a safe directory
-        (use mcarchive_org.server's path validation, or do your own). This method
-        adds defense-in-depth via O_NOFOLLOW but does not validate path confinement.
+        Writes go to a `<dest>.part` staging file. On success, that staging file
+        is atomically renamed to `dest` (POSIX rename is observed all-or-nothing).
+        On any failure, the `.part` file remains and a follow-up call resumes
+        from it — meaning the user's directory only ever contains complete files
+        or `.part` files (which clearly signal incomplete state).
+
+        - `dest` already complete (no .part) and overwrite implied false →
+          early-return with `already_complete: True` (still verifies MD5 if asked).
+        - `.part` exists → resume from its size, append, then promote on success.
+        - Neither exists → fresh download to `.part`, promote on success.
+
+        Caller is responsible for path confinement; this method adds O_NOFOLLOW
+        defense-in-depth but does not enforce a download root.
         """
         validate_identifier(identifier)
         validate_filename(filename)
@@ -343,19 +353,50 @@ class ArchiveClient:
         # check should already have caught this, but redundant defense is cheap.
         if dest.parent.is_symlink():
             raise ArchiveError(f"refusing to write into symlinked directory: {dest.parent}")
+        # Refuse to "download over" a symlink at dest. Even though the staging
+        # rename would replace (not follow) the symlink, predictable refusal is
+        # better than silent symlink removal — that surprises the user and could
+        # destroy a symlink farm they intentionally set up.
+        if dest.is_symlink():
+            raise ArchiveError(f"refusing to write through symlink at {dest}")
 
-        resume_from = dest.stat().st_size if dest.exists() and not dest.is_symlink() else 0
-        # is_symlink() detection: if dest is a symlink, treat as fresh (open with
-        # O_NOFOLLOW will refuse anyway, so we won't actually corrupt the target).
+        part = dest.with_name(dest.name + ".part")
+        # Same protection on the staging path.
+        if part.is_symlink():
+            raise ArchiveError(f"refusing to write through symlink at {part}")
+
+        # Short-circuit: dest already exists complete and no .part to resume.
+        if dest.exists() and not dest.is_symlink() and not part.exists():
+            size = dest.stat().st_size
+            result: dict[str, Any] = {
+                "path": str(dest),
+                "bytes_written": size,
+                "resumed_from": size,
+                "already_complete": True,
+            }
+            if verify_md5:
+                # Verify the existing file matches the expected hash.
+                hasher = hashlib.md5()
+                with dest.open("rb") as fh:
+                    while chunk := fh.read(1 << 16):
+                        hasher.update(chunk)
+                actual = hasher.hexdigest()
+                result["md5_actual"] = actual
+                result["md5_expected"] = verify_md5
+                result["md5_ok"] = actual.lower() == verify_md5.lower()
+            return result
+
+        # Resume from .part if present; otherwise fresh.
+        resume_from = part.stat().st_size if part.exists() and not part.is_symlink() else 0
 
         hasher = hashlib.md5() if verify_md5 else None
         if hasher and resume_from:
-            with dest.open("rb") as f:
-                while chunk := f.read(1 << 16):
+            with part.open("rb") as fh:
+                while chunk := fh.read(1 << 16):
                     hasher.update(chunk)
 
         bytes_written = resume_from
-        f = _safe_open_for_write(dest, append=resume_from > 0)
+        f = _safe_open_for_write(part, append=resume_from > 0)
         try:
             async for chunk in self.stream_file(identifier, filename, resume_from=resume_from):
                 f.write(chunk)
@@ -365,22 +406,24 @@ class ArchiveClient:
                 if chunk_cb:
                     chunk_cb(bytes_written)
         except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadTimeout) as e:
-            # H1: surface partial-state context so the caller can decide whether
-            # to resume or restart. The bytes already on disk are valid (we only
-            # write whole chunks), so a follow-up call with overwrite=False will
-            # resume cleanly from `bytes_written`.
+            # H1: surface partial-state context. The .part file stays on disk
+            # so a follow-up call with overwrite=False resumes from bytes_written.
             raise ArchiveError(
                 f"download interrupted after {bytes_written - resume_from} new bytes "
-                f"({bytes_written} total on disk, resumed from {resume_from}). "
-                f"File at {dest} — call download_file again to resume. Cause: {e!r}"
+                f"({bytes_written} total in {part.name}, resumed from {resume_from}). "
+                f"Call download_file again to resume. Cause: {e!r}"
             ) from e
         finally:
             f.close()
 
-        result: dict[str, Any] = {
+        # Atomic promotion — only after the stream completed cleanly.
+        os.replace(part, dest)
+
+        result = {
             "path": str(dest),
             "bytes_written": bytes_written,
             "resumed_from": resume_from,
+            "already_complete": False,
         }
         if verify_md5 and hasher:
             actual = hasher.hexdigest()

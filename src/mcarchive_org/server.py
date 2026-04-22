@@ -342,13 +342,18 @@ async def download_file(
     so two parallel tool invocations can't race on the same destination file.
     """
     dest = _confine_dest(identifier, filename, dest_dir)
+    part = dest.with_name(dest.name + ".part")
 
     lock = _download_lock_for(identifier, filename)
     async with lock:
-        if overwrite and (dest.exists() or dest.is_symlink()):
-            # is_symlink() before exists() — a dangling symlink reports exists()=False
-            # but we still want to remove the link itself rather than follow it.
-            dest.unlink()
+        if overwrite:
+            # Remove both the final file AND any leftover .part — we want to start
+            # truly fresh, not resume an old partial. is_symlink check first since
+            # a dangling symlink reports exists()=False.
+            if dest.exists() or dest.is_symlink():
+                dest.unlink()
+            if part.exists() or part.is_symlink():
+                part.unlink()
 
         try:
             c = await get_shared_client()
@@ -361,6 +366,76 @@ async def download_file(
     result["filename"] = filename
     result["size_human"] = _human_size(result.get("bytes_written"))
     return result
+
+
+# ---------- runtime configuration ----------
+
+# Paths we refuse to use as a download root no matter what — these are system
+# directories where writing junk is genuinely harmful. The user's MCP client
+# can usually re-launch with MCARCHIVE_DOWNLOAD_ROOT pointing anywhere they
+# want at startup; this guard is just for the LLM-driven set_download_root tool.
+_FORBIDDEN_ROOTS = frozenset({
+    "/", "/etc", "/usr", "/bin", "/sbin", "/var", "/sys", "/proc", "/dev", "/boot", "/root",
+})
+
+
+def _check_root_safety(p: Path) -> None:
+    s = str(p)
+    if s in _FORBIDDEN_ROOTS:
+        raise ValueError(f"refusing to use system directory as download root: {s}")
+    for forbidden in _FORBIDDEN_ROOTS:
+        if forbidden != "/" and s.startswith(forbidden + "/"):
+            raise ValueError(f"refusing to use system directory as download root: {s}")
+
+
+@mcp.tool
+def get_download_root() -> dict[str, Any]:
+    """Report the directory where download_file writes by default.
+
+    Useful at the start of a session to confirm where files will land. The
+    `source` field tells you whether the value came from the MCARCHIVE_DOWNLOAD_ROOT
+    env var or from the built-in default of `./downloads` under the server's CWD.
+    """
+    raw_env = os.environ.get("MCARCHIVE_DOWNLOAD_ROOT")
+    root = _resolve_download_root().resolve()
+    return {
+        "download_root": str(root),
+        "exists": root.exists(),
+        "writable": os.access(root, os.W_OK) if root.exists() else None,
+        "source": "MCARCHIVE_DOWNLOAD_ROOT env var" if raw_env else "default (./downloads under server CWD)",
+        "raw_env_value": raw_env,
+    }
+
+
+@mcp.tool
+def set_download_root(
+    path: Annotated[
+        str,
+        Field(description="New download root path. '~' is expanded; the directory is created if missing."),
+    ],
+) -> dict[str, Any]:
+    """Change the download root for the rest of this MCP server session.
+
+    Useful when running as a stdio MCP server, since you can't otherwise
+    re-export environment variables to a running child process. The change
+    persists until the server process exits or set_download_root is called
+    again. System directories (/etc, /usr, /var, /sys, /proc, /dev, /boot,
+    /root, /bin, /sbin, /) are refused.
+    """
+    expanded = Path(path).expanduser().resolve()
+    _check_root_safety(expanded)
+
+    previous = _resolve_download_root().resolve()
+    expanded.mkdir(parents=True, exist_ok=True)
+    if not os.access(expanded, os.W_OK):
+        raise ValueError(f"download root not writable: {expanded}")
+
+    os.environ["MCARCHIVE_DOWNLOAD_ROOT"] = str(expanded)
+    return {
+        "download_root": str(expanded),
+        "previous": str(previous),
+        "changed": str(expanded) != str(previous),
+    }
 
 
 # ---------- resources ----------

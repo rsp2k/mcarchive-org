@@ -223,6 +223,127 @@ async def test_invalid_json_response_surfaced():
 # ---------- happy path ----------
 
 
+# ---------- M1: retry/backoff with Retry-After ----------
+
+
+async def test_retry_on_429_then_success(monkeypatch):
+    """First call gets 429 with Retry-After: 0, second call succeeds."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(d: float) -> None:
+        sleeps.append(d)
+
+    monkeypatch.setattr("mcarchive_org.client.asyncio.sleep", fake_sleep)
+
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "slow down"})
+        return httpx.Response(200, json={"response": {"numFound": 0, "docs": []}})
+
+    async with _client_with(handler) as c:
+        result = await c.search(query="x", rows=1)
+    assert result["num_found"] == 0
+    assert calls["n"] == 2
+    assert sleeps == [0.0]  # honored Retry-After: 0
+
+
+async def test_retry_exhaustion_raises_with_body(monkeypatch):
+    """If 429 persists past max_attempts, the final error body is surfaced."""
+    monkeypatch.setattr("mcarchive_org.client.asyncio.sleep", lambda d: _noop_sleep())
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": "rate limit exhausted"})
+
+    async with _client_with(handler) as c:
+        with pytest.raises(ArchiveError, match="rate limit exhausted"):
+            await c.search(query="x")
+
+
+async def _noop_sleep():
+    """Used in place of asyncio.sleep when we don't care about backoff timing."""
+
+
+async def test_retry_on_503_for_stream(monkeypatch, tmp_path):
+    """Stream-level retry: 503 once, then 200 with body."""
+    monkeypatch.setattr("mcarchive_org.client.asyncio.sleep", lambda d: _noop_sleep())
+
+    body = b"actual file body"
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(503, text="overloaded")
+        return httpx.Response(200, content=body)
+
+    dest = tmp_path / "f.bin"
+    async with _client_with(handler) as c:
+        result = await c.download_to_file("nasa", "f.bin", dest)
+    assert result["bytes_written"] == len(body)
+    assert calls["n"] == 2
+    assert dest.read_bytes() == body
+
+
+async def test_retry_after_http_date_form(monkeypatch):
+    """Retry-After can be an HTTP-date; we must parse it to a delta seconds."""
+    sleeps: list[float] = []
+
+    async def fake_sleep(d: float) -> None:
+        sleeps.append(d)
+
+    monkeypatch.setattr("mcarchive_org.client.asyncio.sleep", fake_sleep)
+    calls = {"n": 0}
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # An HTTP-date in the past should produce a 0-or-negative wait, clamped to 0.
+            return httpx.Response(429, headers={"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"})
+        return httpx.Response(200, json={"response": {"numFound": 0, "docs": []}})
+
+    async with _client_with(handler) as c:
+        await c.search(query="x")
+    assert sleeps == [0.0]
+
+
+# ---------- H1: stream-abort error context ----------
+
+
+async def test_stream_abort_raises_archive_error_with_byte_count(tmp_path):
+    """If httpx raises mid-stream, we wrap it in ArchiveError with byte count
+    so the caller knows where the partial download ended."""
+
+    # Yield enough bytes to flush past httpx's internal chunk buffer (64KB) so
+    # at least one chunk reaches our writer before the error fires.
+    chunk_payload = b"X" * (1 << 17)  # 128KB — multiple buffer fills
+
+    async def evil_body():
+        yield chunk_payload
+        raise httpx.ReadError("simulated network drop")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=evil_body())
+
+    dest = tmp_path / "interrupted.bin"
+    async with _client_with(handler) as c:
+        with pytest.raises(ArchiveError) as exc_info:
+            await c.download_to_file("nasa", "interrupted.bin", dest)
+
+    msg = str(exc_info.value)
+    assert "interrupted after" in msg
+    assert "ReadError" in msg
+    # Partial bytes ARE on disk — at least the first delivered chunk.
+    on_disk = dest.read_bytes()
+    assert len(on_disk) > 0
+    assert on_disk == chunk_payload[: len(on_disk)]
+
+
+# ---------- happy path ----------
+
+
 async def test_fresh_download_writes_full_body(tmp_path):
     body = b"hello world" * 100
     dest = tmp_path / "new.bin"

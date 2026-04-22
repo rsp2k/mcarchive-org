@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import os
 from pathlib import Path
@@ -13,11 +14,31 @@ from pydantic import Field
 
 from mcarchive_org import __version__
 from mcarchive_org.client import (
-    ArchiveClient,
     ArchiveError,
+    get_shared_client,
     validate_filename,
     validate_identifier,
 )
+
+# Per-(identifier, filename) locks to serialize concurrent downloads of the same
+# file inside the same process. Cross-process races would still need an fcntl
+# advisory lock; a single MCP-server process is the common case.
+_download_locks: dict[str, asyncio.Lock] = {}
+
+
+def _download_lock_for(identifier: str, filename: str) -> asyncio.Lock:
+    """Get-or-create the in-process lock for one (identifier, filename) pair.
+
+    Safe without an outer lock because asyncio is cooperative: there are no
+    awaits between the dict check and the dict set, so two coroutines can't
+    interleave inside this function.
+    """
+    key = f"{identifier}::{filename}"
+    lock = _download_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _download_locks[key] = lock
+    return lock
 
 
 def _resolve_download_root() -> Path:
@@ -83,6 +104,30 @@ def _matches(name: str, format_: str | None, name_glob: str | None, formats: lis
     return not (formats and (format_ or "").lower() not in {f.lower() for f in formats})
 
 
+def _normalize_collection(value: Any) -> list[str]:
+    """archive.org returns `collection` as either str or list[str]. Normalize to list.
+
+    Stable shape lets LLMs write `if 'foo' in doc['collection']` without first
+    having to remember which type they're holding.
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        return [str(x) for x in value if x]
+    return [str(value)]
+
+
+def _enrich_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    """Apply normalization + derived fields to a search-result doc or metadata blob."""
+    out = dict(doc)
+    if "collection" in out:
+        out["collection"] = _normalize_collection(out["collection"])
+    out["is_collection"] = out.get("mediatype") == "collection"
+    return out
+
+
 def _confine_dest(identifier: str, filename: str, dest_dir: str | None) -> Path:
     """Construct + verify the download destination path.
 
@@ -133,19 +178,21 @@ async def search_items(
     """Search archive.org items. Good for small/interactive queries.
 
     Returns up to `rows` matching items plus `num_found` (total hits) and `has_more`.
+    Each doc has `is_collection` derived from mediatype; `collection` is always a list.
     Use scrape_items for bulk iteration over large result sets.
     """
-    async with ArchiveClient() as c:
-        result = await c.search(query=query, fields=fields, sort=sort, rows=rows, page=page)
+    c = await get_shared_client()
+    result = await c.search(query=query, fields=fields, sort=sort, rows=rows, page=page)
     total = result["num_found"]
-    seen = (page - 1) * rows + len(result["docs"])
+    docs = [_enrich_doc(d) for d in result["docs"]]
+    seen = (page - 1) * rows + len(docs)
     return {
         "query": query,
         "num_found": total,
         "page": page,
         "rows": rows,
         "has_more": seen < total,
-        "docs": result["docs"],
+        "docs": docs,
     }
 
 
@@ -160,11 +207,12 @@ async def scrape_items(
     """Scrape API — high-throughput cursor-paginated search. count >= 100.
 
     Response includes `cursor` (for next page) when more results exist; missing when done.
+    Each item has `is_collection` derived from mediatype; `collection` is always a list.
     """
-    async with ArchiveClient() as c:
-        data = await c.scrape(query=query, fields=fields, sorts=sorts, count=count, cursor=cursor)
+    c = await get_shared_client()
+    data = await c.scrape(query=query, fields=fields, sorts=sorts, count=count, cursor=cursor)
     return {
-        "items": data.get("items", []),
+        "items": [_enrich_doc(d) for d in data.get("items", [])],
         "count": data.get("count"),
         "total": data.get("total"),
         "next_cursor": data.get("cursor"),
@@ -189,15 +237,17 @@ async def _fetch_item_metadata(identifier: str, include_files: bool) -> dict[str
     """Shared metadata-fetching logic. Used by both the tool and the MCP resource
     so neither has to depend on the other's `.fn` attribute."""
     validate_identifier(identifier)
-    async with ArchiveClient() as c:
-        data = await c.metadata(identifier)
+    c = await get_shared_client()
+    data = await c.metadata(identifier)
 
     md = data.get("metadata", {})
+    mediatype = md.get("mediatype")
     out: dict[str, Any] = {
         "identifier": md.get("identifier", identifier),
         "title": md.get("title"),
-        "mediatype": md.get("mediatype"),
-        "collection": md.get("collection"),
+        "mediatype": mediatype,
+        "is_collection": mediatype == "collection",
+        "collection": _normalize_collection(md.get("collection")),
         "creator": md.get("creator"),
         "date": md.get("date"),
         "description": md.get("description"),
@@ -235,8 +285,8 @@ async def list_files(
     Each entry includes a ready-to-use `download_url`.
     """
     validate_identifier(identifier)
-    async with ArchiveClient() as c:
-        files = await c.files(identifier)
+    c = await get_shared_client()
+    files = await c.files(identifier)
 
     matches = [
         _enrich_file(identifier, f)
@@ -287,20 +337,25 @@ async def download_file(
     The destination is path-confined to either `dest_dir` (when given) or
     $MCARCHIVE_DOWNLOAD_ROOT/{identifier}. Filenames containing '..', absolute
     paths, or NUL bytes are rejected before any FS or network I/O.
+
+    Concurrent calls for the same (identifier, filename) are serialized in-process
+    so two parallel tool invocations can't race on the same destination file.
     """
     dest = _confine_dest(identifier, filename, dest_dir)
-    if overwrite and dest.exists() and not dest.is_symlink():
-        dest.unlink()
-    elif overwrite and dest.is_symlink():
-        # Don't follow the symlink to delete the target; remove the link itself.
-        dest.unlink()
 
-    try:
-        async with ArchiveClient() as c:
+    lock = _download_lock_for(identifier, filename)
+    async with lock:
+        if overwrite and (dest.exists() or dest.is_symlink()):
+            # is_symlink() before exists() — a dangling symlink reports exists()=False
+            # but we still want to remove the link itself rather than follow it.
+            dest.unlink()
+
+        try:
+            c = await get_shared_client()
             result = await c.download_to_file(identifier, filename, dest, verify_md5=verify_md5)
-    except ArchiveError as e:
-        # Re-raise with the destination context so the caller can act on it.
-        raise ArchiveError(f"{e} (dest={dest})") from e
+        except ArchiveError as e:
+            # Re-raise with the destination context so the caller can act on it.
+            raise ArchiveError(f"{e} (dest={dest})") from e
 
     result["identifier"] = identifier
     result["filename"] = filename

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import hashlib
 import os
+import random
 import re
 from collections.abc import AsyncIterator
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -22,6 +25,30 @@ DEFAULT_TIMEOUT = httpx.Timeout(30.0, read=60.0)
 # Archive.org documents identifiers as [A-Za-z0-9._-], starting with alnum, max 100 chars.
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _MAX_FILENAME = 512
+
+# Retry policy for archive.org's transient overload responses.
+_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+_RETRY_MAX_ATTEMPTS = 3
+_RETRY_MAX_DELAY = 30.0
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> float:
+    """Compute backoff for a retryable response. Honors Retry-After when present."""
+    retry_after = response.headers.get("Retry-After")
+    if retry_after:
+        try:
+            return min(float(retry_after), _RETRY_MAX_DELAY)
+        except ValueError:
+            try:
+                # HTTP-date form
+                dt = parsedate_to_datetime(retry_after)
+                from datetime import datetime, timezone
+                wait = (dt - datetime.now(tz=timezone.utc)).total_seconds()
+                return min(max(wait, 0.0), _RETRY_MAX_DELAY)
+            except (TypeError, ValueError):
+                pass
+    # Exponential backoff with jitter: 1s, 2s, 4s + [0,1)s
+    return min((2 ** attempt) + random.random(), _RETRY_MAX_DELAY)
 
 
 class ArchiveError(RuntimeError):
@@ -131,12 +158,20 @@ class ArchiveClient:
     # ---------- internal: error-surfacing fetch ----------
 
     async def _fetch_json(self, url: str, params: Any = None) -> Any:
-        """GET + JSON decode with archive.org-friendly error messages.
+        """GET + JSON decode with archive.org-friendly error messages and retry.
 
-        Wraps raise_for_status so that 4xx/5xx responses include a body preview
-        in the exception — invaluable for an LLM trying to fix a bad query.
+        Retries on 429/502/503/504 with Retry-After honored. 4xx/5xx responses
+        that aren't retryable include a body preview in the exception —
+        invaluable for an LLM trying to fix a bad query.
         """
-        r = await self._client.get(url, params=params)
+        r: httpx.Response | None = None
+        for attempt in range(_RETRY_MAX_ATTEMPTS):
+            r = await self._client.get(url, params=params)
+            if r.status_code in _RETRY_STATUSES and attempt < _RETRY_MAX_ATTEMPTS - 1:
+                await asyncio.sleep(_retry_delay(r, attempt))
+                continue
+            break
+        assert r is not None  # the loop runs at least once
         if r.is_error:
             body = r.text[:500] if r.content else ""
             raise ArchiveError(f"HTTP {r.status_code} from {r.url}: {body}".strip())
@@ -243,8 +278,11 @@ class ArchiveClient:
     ) -> AsyncIterator[bytes]:
         """Async byte iterator. If resume_from > 0, requires a 206 response.
 
+        Retries on 429/502/503/504 BEFORE yielding any bytes (so retry never
+        risks corrupting a partially-written file).
+
         Raises ArchiveError BEFORE yielding any bytes if:
-          - the server returns a 4xx/5xx
+          - the server returns a non-retryable 4xx/5xx
           - resume was requested but the server returned 200 (Range ignored)
           - the Content-Range start byte doesn't match resume_from
         """
@@ -256,27 +294,32 @@ class ArchiveClient:
             headers["Range"] = f"bytes={resume_from}-"
         url = self.download_url(identifier, filename)
 
-        async with self._client.stream("GET", url, headers=headers) as r:
-            if r.is_error:
-                body = (await r.aread())[:500].decode("utf-8", errors="replace")
-                raise ArchiveError(f"HTTP {r.status_code} from {r.url}: {body}".strip())
-            if resume_from > 0:
-                if r.status_code != 206:
-                    raise ArchiveError(
-                        f"server ignored Range request (got HTTP {r.status_code}); "
-                        f"local file may be stale — retry download_file with overwrite=True"
-                    )
-                # Verify the byte range starts where we expect. archive.org's CDN
-                # is normally well-behaved here, but trust-but-verify.
-                cr = r.headers.get("Content-Range", "")
-                m = re.match(r"bytes\s+(\d+)-", cr)
-                if m and int(m.group(1)) != resume_from:
-                    raise ArchiveError(
-                        f"Content-Range start {m.group(1)} != resume_from {resume_from}; "
-                        f"refusing to corrupt {filename}"
-                    )
-            async for chunk in r.aiter_bytes(chunk_size=1 << 16):
-                yield chunk
+        for attempt in range(_RETRY_MAX_ATTEMPTS):
+            async with self._client.stream("GET", url, headers=headers) as r:
+                if r.status_code in _RETRY_STATUSES and attempt < _RETRY_MAX_ATTEMPTS - 1:
+                    await asyncio.sleep(_retry_delay(r, attempt))
+                    continue
+                if r.is_error:
+                    body = (await r.aread())[:500].decode("utf-8", errors="replace")
+                    raise ArchiveError(f"HTTP {r.status_code} from {r.url}: {body}".strip())
+                if resume_from > 0:
+                    if r.status_code != 206:
+                        raise ArchiveError(
+                            f"server ignored Range request (got HTTP {r.status_code}); "
+                            f"local file may be stale — retry download_file with overwrite=True"
+                        )
+                    # Verify the byte range starts where we expect. archive.org's CDN
+                    # is normally well-behaved here, but trust-but-verify.
+                    cr = r.headers.get("Content-Range", "")
+                    m = re.match(r"bytes\s+(\d+)-", cr)
+                    if m and int(m.group(1)) != resume_from:
+                        raise ArchiveError(
+                            f"Content-Range start {m.group(1)} != resume_from {resume_from}; "
+                            f"refusing to corrupt {filename}"
+                        )
+                async for chunk in r.aiter_bytes(chunk_size=1 << 16):
+                    yield chunk
+                return
 
     async def download_to_file(
         self,
@@ -321,6 +364,16 @@ class ArchiveClient:
                     hasher.update(chunk)
                 if chunk_cb:
                     chunk_cb(bytes_written)
+        except (httpx.ReadError, httpx.RemoteProtocolError, httpx.ConnectError, httpx.ReadTimeout) as e:
+            # H1: surface partial-state context so the caller can decide whether
+            # to resume or restart. The bytes already on disk are valid (we only
+            # write whole chunks), so a follow-up call with overwrite=False will
+            # resume cleanly from `bytes_written`.
+            raise ArchiveError(
+                f"download interrupted after {bytes_written - resume_from} new bytes "
+                f"({bytes_written} total on disk, resumed from {resume_from}). "
+                f"File at {dest} — call download_file again to resume. Cause: {e!r}"
+            ) from e
         finally:
             f.close()
 
@@ -335,3 +388,38 @@ class ArchiveClient:
             result["md5_expected"] = verify_md5
             result["md5_ok"] = actual.lower() == verify_md5.lower()
         return result
+
+
+# ---------- H7: process-wide shared client ----------
+#
+# An MCP server typically lives forever serving one LLM. Spinning up a fresh
+# httpx.AsyncClient per tool call wastes a TCP+TLS handshake (~200-400ms) and
+# burns ephemeral ports under parallel fan-out. Share one client across calls.
+
+_shared_client: ArchiveClient | None = None
+
+
+async def get_shared_client() -> ArchiveClient:
+    """Return the process-wide shared ArchiveClient, creating it on first use.
+
+    Tests should NOT use this — construct an ArchiveClient(transport=...)
+    directly so MockTransport injection works without leaking into other tests.
+    """
+    global _shared_client
+    if _shared_client is None:
+        # The race window here is small. If two coroutines both create, one
+        # client gets discarded — wasteful but not corrupting.
+        client = ArchiveClient()
+        if _shared_client is None:
+            _shared_client = client
+        else:
+            await client.aclose()
+    return _shared_client
+
+
+async def close_shared_client() -> None:
+    """Close and clear the shared client. Useful for tests; safe to call many times."""
+    global _shared_client
+    if _shared_client is not None:
+        c, _shared_client = _shared_client, None
+        await c.aclose()

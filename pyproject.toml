@@ -29,7 +29,11 @@ dependencies = [
 mcarchive-org = "mcarchive_org.server:main"
 
 [project.urls]
-Homepage = "https://archive.org/developers/"
+Homepage = "https://git.supported.systems/rsp2k/mcarchive-org"
+Repository = "https://git.supported.systems/rsp2k/mcarchive-org"
+"Bug Tracker" = "https://git.supported.systems/rsp2k/mcarchive-org/issues"
+Changelog = "https://git.supported.systems/rsp2k/mcarchive-org/src/branch/main/CHANGELOG.md"
+"Archive.org API docs" = "https://archive.org/developers/"
 
 [build-system]
 requires = ["hatchling"]

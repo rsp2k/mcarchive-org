@@ -1,6 +1,6 @@
 [project]
 name = "mcarchive-org"
-version = "2026.04.21"
+version = "2026.4.21.1"
 description = "MCP server for searching and downloading files from the Internet Archive (archive.org)"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,10 +29,10 @@ dependencies = [
 mcarchive-org = "mcarchive_org.server:main"
 
 [project.urls]
-Homepage = "https://git.supported.systems/rsp2k/mcarchive-org"
-Repository = "https://git.supported.systems/rsp2k/mcarchive-org"
-"Bug Tracker" = "https://git.supported.systems/rsp2k/mcarchive-org/issues"
-Changelog = "https://git.supported.systems/rsp2k/mcarchive-org/src/branch/main/CHANGELOG.md"
+Homepage = "https://git.supported.systems/warehack.ing/mcarchive-org"
+Repository = "https://git.supported.systems/warehack.ing/mcarchive-org"
+"Bug Tracker" = "https://git.supported.systems/warehack.ing/mcarchive-org/issues"
+Changelog = "https://git.supported.systems/warehack.ing/mcarchive-org/src/branch/main/CHANGELOG.md"
 "Archive.org API docs" = "https://archive.org/developers/"
 
 [build-system]
